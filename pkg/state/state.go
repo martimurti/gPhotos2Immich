@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -48,19 +49,12 @@ func (s *SyncState) Load() error {
 // Save writes the state file to disk (only if dirty)
 func (s *SyncState) Save() error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !s.dirty {
-		s.mu.Unlock()
 		return nil
 	}
-	// Copy data under lock
-	data := make(map[string]string, len(s.assets))
-	for k, v := range s.assets {
-		data[k] = v
-	}
-	s.dirty = false
-	s.mu.Unlock()
 
-	jsonData, err := json.MarshalIndent(data, "", "  ")
+	jsonData, err := json.MarshalIndent(s.assets, "", "  ")
 	if err != nil {
 		return fmt.Errorf("failed to marshal state: %w", err)
 	}
@@ -78,6 +72,7 @@ func (s *SyncState) Save() error {
 	if err := os.Rename(tmpPath, s.filePath); err != nil {
 		return fmt.Errorf("failed to rename state file: %w", err)
 	}
+	s.dirty = false
 	return nil
 }
 
@@ -103,8 +98,8 @@ func (s *SyncState) AssetIDs() map[string]bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	ids := make(map[string]bool, len(s.assets))
-	for _, id := range s.assets {
-		if id != "" {
+	for key, id := range s.assets {
+		if id != "" && !strings.HasPrefix(key, "album/") {
 			ids[id] = true
 		}
 	}

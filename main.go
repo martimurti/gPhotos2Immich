@@ -50,6 +50,7 @@ func main() {
 	var (
 		currentAppMu sync.RWMutex
 		currentApp   *app.App
+		stopCurrent  func()
 	)
 
 	var webUI *web.Server
@@ -57,27 +58,24 @@ func main() {
 	if !disableWebUI {
 		// Start web UI in the background
 		webUI = web.NewServer("config.json")
-		webUI.OnConfigChange = func() {
-			cfg, err := config.ReadConfig("config.json")
-			if err != nil || cfg.Validate() != nil {
-				// Invalid or unreadable configuration cannot be applied live;
-				// the startup path reports it and waits for the next update.
-				log.Println("Configuration updated via web UI, but it is not valid yet.")
-				return
-			}
-			currentAppMu.RLock()
-			appl := currentApp
-			currentAppMu.RUnlock()
-			if appl != nil && !app.NeedsRestart(appl.Config(), cfg) {
-				appl.UpdateConfig(cfg)
+		webUI.OnConfigChange = func(cfg *config.Config) bool {
+			currentAppMu.Lock()
+			defer currentAppMu.Unlock()
+			if cfg != nil && cfg.Validate() == nil && currentApp != nil &&
+				!app.NeedsRestart(currentApp.Config(), cfg) {
+				currentApp.UpdateConfig(cfg)
 				log.Println("Configuration applied live.")
-				return
+				return false
 			}
-			log.Println("Configuration updated via web UI.")
+			if stopCurrent != nil {
+				stopCurrent()
+				currentApp, stopCurrent = nil, nil
+			}
 			select {
 			case reloadCh <- struct{}{}:
 			default:
 			}
+			return true
 		}
 		webUI.OnSyncTrigger = func() {
 			currentAppMu.RLock()
@@ -123,7 +121,20 @@ func main() {
 	}()
 
 	for {
-		cfg, err := config.ReadConfig("config.json")
+		var cfg *config.Config
+		var revision uint64
+		var err error
+		if webUI == nil {
+			cfg, err = config.ReadConfig("config.json")
+		} else {
+			// A reload request queued before this read is covered by the
+			// snapshot. Edits after the read invalidate its revision.
+			select {
+			case <-reloadCh:
+			default:
+			}
+			cfg, revision, err = webUI.ReadConfig()
+		}
 		if err != nil || cfg.Validate() != nil {
 			if err != nil {
 				log.Printf("Warning: %v\n", err)
@@ -161,29 +172,32 @@ func main() {
 			}
 		}
 
-		currentAppMu.Lock()
-		currentApp = application
-		currentAppMu.Unlock()
-
-		if !disableWebUI {
-			webUI.SetSyncBack(application.SyncBack)
-			webUI.SetPrivateImport(application.PrivateImport)
-		}
-
 		appCtx, cancelApp := context.WithCancel(rootCtx)
+		stop := func() {
+			cancelApp()
+			application.PrivateImport.Close()
+		}
+		if webUI != nil && !webUI.AttachRuntime(revision, application.SyncBack, application.PrivateImport, func() {
+			currentAppMu.Lock()
+			defer currentAppMu.Unlock()
+			currentApp, stopCurrent = application, stop
+		}) {
+			stop()
+			continue
+		}
 		application.StartSyncBack(appCtx)
 
 		// Run app in a goroutine
 		appErrCh := make(chan error, 1)
 		go func() {
-			defer func() {
-				currentAppMu.Lock()
-				if currentApp == application {
-					currentApp = nil
-				}
-				currentAppMu.Unlock()
-			}()
-			appErrCh <- application.Run(appCtx)
+			err := application.Run(appCtx)
+			stop()
+			currentAppMu.Lock()
+			if currentApp == application {
+				currentApp, stopCurrent = nil, nil
+			}
+			currentAppMu.Unlock()
+			appErrCh <- err
 		}()
 
 		select {

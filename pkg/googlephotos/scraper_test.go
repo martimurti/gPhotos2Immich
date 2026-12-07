@@ -1,6 +1,13 @@
 package googlephotos
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+)
 
 func TestIsLikelyLivePhotoSidecar(t *testing.T) {
 	marker := []byte("com.apple.quicktime.content.identifier")
@@ -30,4 +37,32 @@ func TestIsLikelyLivePhotoSidecar(t *testing.T) {
 			t.Fatal("ordinary video without Apple Live Photo metadata was misclassified")
 		}
 	})
+}
+
+func TestScrapeAlbumReportsFailedContinuation(t *testing.T) {
+	client := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `AF_initDataCallback({key:'ds:1',data:[null,[["item",["https://lh3.googleusercontent.com/item",1,1]]],"continuation"]});`)
+	}))
+	album, err := ScrapeAlbum(context.Background(), client, "https://photos.google.com/share/test-album")
+	if album != nil || err == nil || !strings.Contains(err.Error(), "page 2") {
+		t.Fatalf("album = %v, error = %v, want an incomplete album error", album, err)
+	}
+}
+
+func TestReadBoundedMediaRejectsOversizedResponse(t *testing.T) {
+	t.Setenv("GOOGLE_MEDIA_MAX_MIB", "1")
+	client := newTestClient(nil)
+	if _, err := client.readMedia(&http.Response{ContentLength: (1 << 20) + 1}); !errors.Is(err, ErrMediaTooLarge) {
+		t.Fatalf("oversized media error = %v", err)
+	}
+	if _, err := readBounded(strings.NewReader("abc"), 2, ErrMediaTooLarge); !errors.Is(err, ErrMediaTooLarge) {
+		t.Fatalf("oversized streaming body error = %v", err)
+	}
+	if body, err := readBounded(strings.NewReader("ab"), 2, ErrMediaTooLarge); err != nil || string(body) != "ab" {
+		t.Fatalf("body at size limit = %q, %v", body, err)
+	}
 }

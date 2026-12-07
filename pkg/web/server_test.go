@@ -201,20 +201,12 @@ func TestHandleSync(t *testing.T) {
 		t.Fatal("expected OnSyncTrigger to be called")
 	}
 
-	// Test GET (for easy browser/Home Assistant webhook usage)
+	// The alias also requires POST.
 	reqGet := httptest.NewRequest(http.MethodGet, "/sync_now", nil)
 	wGet := httptest.NewRecorder()
 	s.handleSync(wGet, reqGet)
-
-	respGet := wGet.Result()
-	if respGet.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 OK on GET /sync_now, got %d", respGet.StatusCode)
-	}
-
-	select {
-	case <-triggered:
-	case <-time.After(time.Second):
-		t.Fatal("expected OnSyncTrigger to be called on GET")
+	if wGet.Result().StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on GET /sync_now, got %d", wGet.Result().StatusCode)
 	}
 
 	// Test Method Not Allowed
@@ -295,5 +287,27 @@ func TestLogBufferRedactsSecretSplitAcrossWrites(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), redact.Placeholder) {
 		t.Fatalf("log buffer missing redaction placeholder: %s", buf.String())
+	}
+}
+
+func TestOldConfigRevisionCannotAttachRuntime(t *testing.T) {
+	s := NewServer(filepath.Join(t.TempDir(), "config.json"))
+	_, revision, _ := s.ReadConfig()
+	request := httptest.NewRequest(http.MethodPost, "https://photos.example.test/api/config", strings.NewReader(`{"googlePhotos":[]}`))
+	request.Header.Set("Origin", "https://photos.example.test")
+	response := httptest.NewRecorder()
+	s.handler().ServeHTTP(response, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("same-origin save: %d %s", response.Code, response.Body)
+	}
+	if s.AttachRuntime(revision, nil, nil, func() { t.Fatal("stale runtime attached") }) {
+		t.Fatal("accepted a stale config revision")
+	}
+	_, latest, err := s.ReadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !s.AttachRuntime(latest, nil, nil, func() {}) {
+		t.Fatal("did not accept the saved revision")
 	}
 }

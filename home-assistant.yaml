@@ -4,7 +4,7 @@
 rest_command:
   immich_sync:
     url: "http://serverip:8080/api/sync"
-    method: GET
+    method: POST
 
 rest:
   - resource: "http://serverip:8080/api/status"

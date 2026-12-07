@@ -148,14 +148,14 @@ func TestWaitForImmichRetriesTransientErrorsUntilCancelled(t *testing.T) {
 
 func TestBuildDescription(t *testing.T) {
 	p := googlephotos.Photo{Photographer: "Alice", Description: "Holiday"}
-	got := buildDescription(p, "Album", "https://photos.app.goo.gl/x")
-	want := "Holiday\n\nPhotographer: Alice\n\nSource Album: Album (https://photos.app.goo.gl/x)"
+	got := buildDescription(p, "Album")
+	want := "Holiday\n\nPhotographer: Alice\n\nSource Album: Album"
 	if got != want {
 		t.Fatalf("buildDescription() = %q, want %q", got, want)
 	}
 
-	got = buildDescription(googlephotos.Photo{}, "Album", "url")
-	if got != "Source Album: Album (url)" {
+	got = buildDescription(googlephotos.Photo{}, "Album")
+	if got != "Source Album: Album" {
 		t.Fatalf("empty description = %q", got)
 	}
 }
@@ -191,7 +191,7 @@ func TestResolveStateAsset(t *testing.T) {
 
 	t.Run("no state entry", func(t *testing.T) {
 		app := newApp(t, "safe")
-		if _, action := app.resolveStateAsset("gp_x", false, global()); action != stateNone {
+		if _, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", false, global()); action != stateNone {
 			t.Fatalf("expected stateNone, got %v", action)
 		}
 	})
@@ -200,7 +200,7 @@ func TestResolveStateAsset(t *testing.T) {
 		app := newApp(t, "safe")
 		app.State.Set("gp_x", "img1")
 		idx := global(struct{ id, name, typ string }{"img1", "gp_x.jpg", "IMAGE"})
-		id, action := app.resolveStateAsset("gp_x", false, idx)
+		id, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", false, idx)
 		if action != stateUse || id != "img1" {
 			t.Fatalf("expected stateUse img1, got %v %q", action, id)
 		}
@@ -209,7 +209,7 @@ func TestResolveStateAsset(t *testing.T) {
 	t.Run("deleted asset is skipped in safe mode", func(t *testing.T) {
 		app := newApp(t, "safe")
 		app.State.Set("gp_x", "gone")
-		if _, action := app.resolveStateAsset("gp_x", false, global()); action != stateSkip {
+		if _, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", false, global()); action != stateSkip {
 			t.Fatalf("expected stateSkip, got %v", action)
 		}
 	})
@@ -218,7 +218,7 @@ func TestResolveStateAsset(t *testing.T) {
 		app := newApp(t, "safe")
 		app.State.Set("gp_x", "gone")
 		idx := global(struct{ id, name, typ string }{"cmp1", "gp_x.cmp.jpg", "IMAGE"})
-		id, action := app.resolveStateAsset("gp_x", false, idx)
+		id, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", false, idx)
 		if action != stateUse || id != "cmp1" {
 			t.Fatalf("expected adopted cmp1, got %v %q", action, id)
 		}
@@ -230,7 +230,7 @@ func TestResolveStateAsset(t *testing.T) {
 	t.Run("repair mode reuploads missing asset", func(t *testing.T) {
 		app := newApp(t, "repair")
 		app.State.Set("gp_x", "gone")
-		if _, action := app.resolveStateAsset("gp_x", false, global()); action != stateReupload {
+		if _, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", false, global()); action != stateReupload {
 			t.Fatalf("expected stateReupload, got %v", action)
 		}
 	})
@@ -238,7 +238,7 @@ func TestResolveStateAsset(t *testing.T) {
 	t.Run("fast mode trusts state", func(t *testing.T) {
 		app := newApp(t, "fast")
 		app.State.Set("gp_x", "gone")
-		id, action := app.resolveStateAsset("gp_x", false, global())
+		id, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", false, global())
 		if action != stateUse || id != "gone" {
 			t.Fatalf("expected trusted state, got %v %q", action, id)
 		}
@@ -248,20 +248,29 @@ func TestResolveStateAsset(t *testing.T) {
 		app := newApp(t, "safe")
 		app.State.Set("gp_x", "vid1")
 		idx := global(struct{ id, name, typ string }{id: "vid1", name: "gp_x.mov", typ: "VIDEO"})
-		id, action := app.resolveStateAsset("gp_x", false, idx)
+		id, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", false, idx)
 		if action != stateReprocess || id != "vid1" {
 			t.Fatalf("expected stateReprocess with vid1, got %v %q", action, id)
 		}
 	})
 
-	t.Run("missing global index trusts state", func(t *testing.T) {
-		app := newApp(t, "safe")
-		app.State.Set("gp_x", "gone")
-		id, action := app.resolveStateAsset("gp_x", false, nil)
-		if action != stateUse || id != "gone" {
-			t.Fatalf("expected trusted state, got %v %q", action, id)
-		}
-	})
+	for _, tc := range []struct {
+		mode string
+		want stateAction
+	}{
+		{config.DedupModeSafe, stateSkip},
+		{config.DedupModeRepair, stateReupload},
+		{config.DedupModeFast, stateUse},
+	} {
+		t.Run("missing global index in "+tc.mode+" mode", func(t *testing.T) {
+			app := newApp(t, tc.mode)
+			app.State.Set("gp_x", "gone")
+			id, action := app.resolveStateAsset(app.Config(), "gp_x", "gp_x", false, nil)
+			if action != tc.want || id != "gone" {
+				t.Fatalf("want action %v for cached ID, got %v %q", tc.want, action, id)
+			}
+		})
+	}
 }
 
 func TestApplyDescriptionUpdateWaitsForMetadata(t *testing.T) {
@@ -296,6 +305,7 @@ func TestApplyDescriptionUpdateWaitsForMetadata(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	app.applyDescriptionUpdate(ctx, descriptionUpdate{
+		client:          app.Client,
 		assetID:         "a1",
 		description:     "Photographer: Alice",
 		waitForMetadata: true,
@@ -331,6 +341,7 @@ func TestApplyDescriptionUpdateLeavesUserCaption(t *testing.T) {
 
 	app := newTestApp(t, server.URL)
 	app.applyDescriptionUpdate(context.Background(), descriptionUpdate{
+		client:      app.Client,
 		assetID:     "a1",
 		description: "Photographer: Alice",
 	})
@@ -370,21 +381,28 @@ func TestImmichClientForSelectsAlbumAccount(t *testing.T) {
 	}
 
 	tests := []struct {
-		name     string
-		account  string
-		wantKey  string
-		wantSame bool
+		name      string
+		account   string
+		wantKey   string
+		wantSame  bool
+		wantError bool
 	}{
 		{name: "no album account keeps the primary client", wantSame: true},
 		{name: "mapping id", account: "acc-1", wantKey: "key-1"},
 		{name: "immich user id", account: "owner-1", wantKey: "key-1"},
 		{name: "trimmed and case insensitive", account: " ACC-1 ", wantKey: "key-1"},
-		{name: "mapping without a key keeps the primary client", account: "acc-2", wantSame: true},
-		{name: "unknown mapping keeps the primary client", account: "missing", wantSame: true},
+		{name: "mapping without a key fails", account: "acc-2", wantError: true},
+		{name: "unknown mapping fails", account: "missing", wantError: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := app.immichClientFor(config.GooglePhotosConfig{ImmichAccountID: tt.account})
+			got, err := app.immichClientFor(app.Config(), config.GooglePhotosConfig{ImmichAccountID: tt.account})
+			if (err != nil) != tt.wantError {
+				t.Fatalf("client error = %v, want error %v", err, tt.wantError)
+			}
+			if tt.wantError {
+				return
+			}
 			if tt.wantSame {
 				if got != primary {
 					t.Fatalf("expected the primary client, got %#v", got)
@@ -400,9 +418,6 @@ func TestImmichClientForSelectsAlbumAccount(t *testing.T) {
 		})
 	}
 
-	if got := (&App{}).immichClientFor(config.GooglePhotosConfig{ImmichAccountID: "acc-1"}); got != nil {
-		t.Fatalf("without configuration there is no client, got %#v", got)
-	}
 }
 
 func TestPrefetchAlbumAssetsUsesGivenClient(t *testing.T) {
@@ -424,7 +439,10 @@ func TestPrefetchAlbumAssetsUsesGivenClient(t *testing.T) {
 	app := newTestApp(t, server.URL)
 	albumClient := immich.NewClient(server.URL, "album-key", 1)
 
-	index := app.prefetchAlbumAssets(context.Background(), "album-1", app.Logger, albumClient)
+	index, err := app.prefetchAlbumAssets(context.Background(), "album-1", &importOwner{client: albumClient})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if index.Count != 2 {
 		t.Fatalf("index count = %d", index.Count)
 	}
@@ -449,7 +467,10 @@ func TestResolveAlbumIDCreatesWithGivenClient(t *testing.T) {
 	app := newTestApp(t, server.URL)
 	albumClient := immich.NewClient(server.URL, "album-key", 1)
 
-	id := app.resolveAlbumID(context.Background(), config.GooglePhotosConfig{}, "Album", nil, app.Logger, albumClient)
+	id, err := app.resolveAlbumID(context.Background(), config.GooglePhotosConfig{}, "Album", "", app.Logger, &importOwner{client: albumClient})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if id != "new-album" {
 		t.Fatalf("album id = %q", id)
 	}
@@ -459,7 +480,7 @@ func TestResolveAlbumIDCreatesWithGivenClient(t *testing.T) {
 
 	// A configured album id never calls Immich.
 	keys = nil
-	app.resolveAlbumID(context.Background(), config.GooglePhotosConfig{ImmichAlbumID: "album-9"}, "Album", nil, app.Logger, albumClient)
+	app.resolveAlbumID(context.Background(), config.GooglePhotosConfig{ImmichAlbumID: "album-9"}, "Album", "", app.Logger, &importOwner{client: albumClient})
 	if len(keys) != 0 {
 		t.Fatalf("keys = %#v", keys)
 	}
@@ -480,7 +501,10 @@ func TestResolveAlbumIDMatchesCaseInsensitively(t *testing.T) {
 		{Id: "album-2", AlbumName: "Winter"},
 	}
 
-	id := app.resolveAlbumID(context.Background(), config.GooglePhotosConfig{}, "summer 2024", cache, app.Logger, albumClient)
+	id, err := app.resolveAlbumID(context.Background(), config.GooglePhotosConfig{}, "summer 2024", "", app.Logger, &importOwner{client: albumClient, albums: cache})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if id != "album-1" {
 		t.Fatalf("album id = %q, want the cached album", id)
 	}
@@ -633,5 +657,300 @@ func TestNewAndUpdateConfigRegisterSecrets(t *testing.T) {
 	application.UpdateConfig(rotated)
 	if got := redact.String("rotated-secret-key"); strings.Contains(got, "rotated-secret-key") {
 		t.Fatalf("UpdateConfig() did not register the rotated key: %q", got)
+	}
+}
+
+func TestCreateNewAlbumKeepsItsOwnDestination(t *testing.T) {
+	var creates int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		creates++
+		fmt.Fprintf(w, `{"id":"new-album-%d","albumName":"Holiday"}`, creates)
+	}))
+	defer server.Close()
+	application := newTestApp(t, server.URL)
+	owner := &importOwner{
+		client: application.Client,
+		scope:  "owner-scope",
+		albums: []immich.Album{{Id: "existing", AlbumName: "Holiday"}},
+	}
+	ac := config.GooglePhotosConfig{URL: "https://photos.google.com/share/test", CreateNewAlbum: true}
+	for range 2 {
+		id, err := application.resolveAlbumID(context.Background(), ac, "Holiday", "", application.Logger, owner)
+		if id != "new-album-1" || err != nil {
+			t.Fatalf("destination = %q, %v", id, err)
+		}
+	}
+	if creates != 1 || len(application.State.AssetIDs()) != 0 {
+		t.Fatalf("creates = %d, imported assets = %v", creates, application.State.AssetIDs())
+	}
+	application.State.Set("asset/owner-scope/gp_fixture", "preserved-asset")
+	id, err := application.resolveAlbumID(context.Background(), ac, "Holiday", "after-reset", application.Logger, owner)
+	if err != nil || id != "new-album-2" || creates != 2 {
+		t.Fatalf("destination after reset = %q, %v; creates = %d", id, err, creates)
+	}
+	if !application.State.AssetIDs()["preserved-asset"] {
+		t.Fatal("new destination generation discarded asset dedup state")
+	}
+}
+
+func TestImportMembershipUsesSelectedAccountAndReportsFailure(t *testing.T) {
+	var keys []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/albums/target":
+			fmt.Fprint(w, `{"id":"target","assets":[{"id":"other","type":"IMAGE","originalFileName":"other.jpg"}]}`)
+		case r.Method == http.MethodPut && r.URL.Path == "/albums/target/assets":
+			keys = append(keys, r.Header.Get("x-api-key"))
+			fmt.Fprint(w, `[{"id":"asset-1","success":false,"error":"no_permission"}]`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	application := newTestApp(t, server.URL)
+	index := immich.NewAssetIndex()
+	index.Add("asset-1", "gp_photo.jpg", "IMAGE", "")
+	owner := &importOwner{client: immich.NewClient(server.URL, "selected-key", 1), id: "owner-1", scope: "scope", assets: index}
+	album := &googlephotos.Album{Title: "Holiday", Photos: []googlephotos.Photo{{ID: "photo"}}}
+	ac := config.GooglePhotosConfig{ImmichAlbumID: "target"}
+	result := application.importAlbum(context.Background(), application.Config(), ac, owner, album, application.Logger)
+	if result.Err == nil || !strings.Contains(result.Err.Error(), "membership incomplete") {
+		t.Fatalf("expected incomplete membership, got %+v", result)
+	}
+	if len(keys) != 2 || keys[0] != "selected-key" || keys[1] != "selected-key" {
+		t.Fatalf("expected a retry using the selected account, got %v", keys)
+	}
+	if id, ok := application.State.Get("asset/scope/gp_photo"); !ok || id != "asset-1" {
+		t.Fatalf("membership failure lost dedup ID: %q, %t", id, ok)
+	}
+}
+
+func TestMotionPhotoChecksumCheckAvoidsAnUnattachedSidecar(t *testing.T) {
+	for _, withExistingLink := range []bool{false, true} {
+		name := "metadata updates disabled"
+		if withExistingLink {
+			name = "existing pairing preserved"
+		}
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("x-api-key") != "selected-key" {
+					t.Errorf("request used the wrong import key")
+				}
+				switch r.Method + " " + r.URL.Path {
+				case "POST /assets/bulk-upload-check":
+					var check struct {
+						Assets []struct{ ID, Checksum string }
+					}
+					if err := json.NewDecoder(r.Body).Decode(&check); err != nil ||
+						len(check.Assets) != 1 || check.Assets[0].ID != "still" ||
+						check.Assets[0].Checksum != "a9993e364706816aba3e25717850c26c9cd0d89d" {
+						t.Errorf("incorrect checksum check payload: %+v, %v", check, err)
+					}
+					fmt.Fprint(w, `{"results":[{"id":"still","action":"reject","reason":"duplicate","assetId":"existing"}]}`)
+				case "GET /assets/existing":
+					if !withExistingLink {
+						t.Error("metadata-disabled duplicate triggered an asset read")
+					}
+					fmt.Fprint(w, `{"id":"existing","ownerId":"owner-1","livePhotoVideoId":"already-linked"}`)
+				default:
+					t.Errorf("duplicate still unexpectedly caused %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			application := newTestApp(t, server.URL)
+			application.Cfg.UpdateExistingMetadata = withExistingLink
+			owner := &importOwner{client: immich.NewClient(server.URL, "selected-key", 1), id: "owner-1"}
+			media := googlephotos.ItemMedia{Data: []byte("abc"), VideoData: []byte("paired video"), Ext: ".jpg", VideoExt: ".mov"}
+			id, duplicate, sent, err := application.uploadMotionPhoto(context.Background(), application.Config(), owner,
+				media, "gp_fixture", time.Now(), "")
+			if err != nil || id != "existing" || !duplicate || sent != 0 {
+				t.Fatalf("id=%q duplicate=%t bytes=%d error=%v", id, duplicate, sent, err)
+			}
+		})
+	}
+}
+
+func TestNewMotionPhotoKeepsUploadTimePairing(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST /assets/bulk-upload-check":
+			fmt.Fprint(w, `{"results":[{"id":"still","action":"accept"}]}`)
+		case "POST /assets":
+			if err := r.ParseMultipartForm(1 << 20); err != nil {
+				t.Error(err)
+				http.Error(w, "bad fixture upload", http.StatusBadRequest)
+				return
+			}
+			if r.FormValue("visibility") == "hidden" {
+				w.WriteHeader(http.StatusCreated)
+				fmt.Fprint(w, `{"id":"video-id","status":"created"}`)
+				return
+			}
+			if got := r.FormValue("livePhotoVideoId"); got != "video-id" {
+				t.Errorf("still linked to %q, want video-id", got)
+			}
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{"id":"still-id","status":"created"}`)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	application := newTestApp(t, server.URL)
+	owner := &importOwner{client: application.Client, id: "owner-1"}
+	media := googlephotos.ItemMedia{Data: []byte("abc"), VideoData: []byte("paired video"), Ext: ".jpg", VideoExt: ".mov"}
+	id, duplicate, sent, err := application.uploadMotionPhoto(context.Background(), application.Config(), owner,
+		media, "gp_fixture", time.Now(), "")
+	if err != nil || id != "still-id" || duplicate || sent != int64(len(media.Data)+len(media.VideoData)) {
+		t.Fatalf("id=%q duplicate=%t bytes=%d error=%v", id, duplicate, sent, err)
+	}
+}
+
+func TestImportMembershipContinuesWhileAnotherAssetWaitsForRetry(t *testing.T) {
+	var batches [][]string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /albums/target":
+			fmt.Fprint(w, `{"id":"target","assets":[{"id":"other","type":"IMAGE","originalFileName":"other.jpg"}]}`)
+		case "PUT /albums/target/assets":
+			var request struct{ IDs []string }
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Error(err)
+				return
+			}
+			batches = append(batches, request.IDs)
+			results := make([]map[string]any, 0, len(request.IDs))
+			for _, id := range request.IDs {
+				results = append(results, map[string]any{"id": id, "success": id != "denied", "error": "no_permission"})
+			}
+			json.NewEncoder(w).Encode(results)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	application := newTestApp(t, server.URL)
+	index := immich.NewAssetIndex()
+	index.Add("denied", "gp_first.jpg", "IMAGE", "")
+	index.Add("accepted", "gp_second.jpg", "IMAGE", "")
+	owner := &importOwner{client: application.Client, id: "owner-1", scope: "scope", assets: index}
+	album := &googlephotos.Album{Title: "Holiday", Photos: []googlephotos.Photo{{ID: "first"}, {ID: "second"}}}
+	result := application.importAlbum(context.Background(), application.Config(), config.GooglePhotosConfig{ImmichAlbumID: "target"},
+		owner, album, application.Logger)
+	if result.Err == nil || fmt.Sprint(batches) != "[[denied] [accepted] [denied]]" {
+		t.Fatalf("run must report unresolved membership and retry only the failed asset: %+v, batches %v", result, batches)
+	}
+}
+
+func TestMotionPhotoDoesNotReuseATrashedStill(t *testing.T) {
+	for _, preflightReportsTrash := range []bool{false, true} {
+		name := "detail reports trash"
+		if preflightReportsTrash {
+			name = "preflight reports trash"
+		}
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "POST /assets/bulk-upload-check":
+					fmt.Fprintf(w, `{"results":[{"id":"still","action":"reject","reason":"duplicate","assetId":"existing","isTrashed":%t}]}`, preflightReportsTrash)
+				case "GET /assets/existing":
+					if preflightReportsTrash {
+						t.Error("known trashed asset triggered an additional read")
+					}
+					fmt.Fprint(w, `{"id":"existing","ownerId":"owner-1","isTrashed":true}`)
+				default:
+					t.Errorf("trashed still triggered %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			application := newTestApp(t, server.URL)
+			application.Cfg.UpdateExistingMetadata = !preflightReportsTrash
+			owner := &importOwner{client: application.Client, id: "owner-1"}
+			media := googlephotos.ItemMedia{Data: []byte("abc"), VideoData: []byte("paired video"), Ext: ".jpg", VideoExt: ".mov"}
+			id, duplicate, sent, err := application.uploadMotionPhoto(context.Background(), application.Config(), owner,
+				media, "gp_fixture", time.Now(), "")
+			if err == nil || !strings.Contains(err.Error(), "in trash") || id != "" || duplicate || sent != 0 {
+				t.Fatalf("trashed still was reported as recovered: id=%q duplicate=%t bytes=%d error=%v", id, duplicate, sent, err)
+			}
+		})
+	}
+}
+
+func TestPlainStillWaitsForMotionPairingForTheSameOwnerAndContent(t *testing.T) {
+	preflightStarted := make(chan struct{})
+	releasePreflight := make(chan struct{})
+	plainRequest := make(chan struct{}, 1)
+	var release sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "POST /assets/bulk-upload-check":
+			close(preflightStarted)
+			<-releasePreflight
+			fmt.Fprint(w, `{"results":[{"id":"still","action":"accept"}]}`)
+		case "POST /assets":
+			if err := r.ParseMultipartForm(1 << 20); err != nil {
+				t.Error(err)
+				http.Error(w, "bad fixture upload", http.StatusBadRequest)
+				return
+			}
+			switch {
+			case r.FormValue("visibility") == "hidden":
+				w.WriteHeader(http.StatusCreated)
+				fmt.Fprint(w, `{"id":"video-id","status":"created"}`)
+			case r.FormValue("livePhotoVideoId") == "video-id":
+				w.WriteHeader(http.StatusCreated)
+				fmt.Fprint(w, `{"id":"paired-id","status":"created"}`)
+			default:
+				plainRequest <- struct{}{}
+				fmt.Fprint(w, `{"id":"paired-id","status":"duplicate"}`)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	defer release.Do(func() { close(releasePreflight) })
+	application := newTestApp(t, server.URL)
+	owner := &importOwner{client: application.Client, id: "owner-1"}
+	media := googlephotos.ItemMedia{Data: []byte("same still"), VideoData: []byte("paired video"), Ext: ".jpg", VideoExt: ".mov"}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	motionDone := make(chan error, 1)
+	go func() {
+		_, _, _, err := application.uploadMotionPhoto(ctx, application.Config(), owner, media, "gp_motion", time.Now(), "")
+		motionDone <- err
+	}()
+	select {
+	case <-preflightStarted:
+	case <-ctx.Done():
+		t.Fatal("motion worker did not reach preflight")
+	}
+	plainDone := make(chan error, 1)
+	plainStarted := make(chan struct{})
+	go func() {
+		close(plainStarted)
+		_, _, err := application.uploadStill(ctx, owner, media.Data, "gp_plain.jpg", time.Now(), "")
+		plainDone <- err
+	}()
+	<-plainStarted
+	select {
+	case <-plainRequest:
+		t.Fatal("plain still reached Immich while the motion preflight was pending")
+	case <-time.After(100 * time.Millisecond):
+	}
+	release.Do(func() { close(releasePreflight) })
+	if err := <-motionDone; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-plainDone; err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-plainRequest:
+	default:
+		t.Fatal("plain still did not proceed after pairing")
 	}
 }

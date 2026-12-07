@@ -150,8 +150,9 @@ If you compress originals with a tool such as [immich-compressor](https://github
 | --- | --- | --- | --- |
 | `googlePhotos[].url` | string | none | Google Photos shared album link (required). |
 | `googlePhotos[].albumName` | string | auto-detected | Optional override for the Immich album name. If omitted, the Google album title is used. |
+| `googlePhotos[].createNewAlbum` | bool | `false` | Create one dedicated Immich album even if another album has the same name. The new ID is kept in the persistent sync state. An explicit `immichAlbumId` takes precedence. |
 | `googlePhotos[].syncInterval` | string | `24h` | How often to re-check this album (e.g. `12h`, `60m`, `1h30m`). |
-| `googlePhotos[].immichAlbumId` | string | auto-matched | Existing Immich album id. The Web UI selects an exact title match automatically. Leave empty to create the album on the first import when the Google album has photos. |
+| `googlePhotos[].immichAlbumId` | string | auto-matched | Existing Immich album id. The Web UI selects an exact title match in the import account's own unshared albums automatically. Leave empty to create the album on the first import when the Google album has photos. |
 | `googlePhotos[].immichAccountId` | string | default import account | Advanced import owner. Use the account `id` or its Immich user UUID. Empty uses the default import account. |
 | `googlePhotos[].uploadToGoogle` | bool | `false` | Upload new assets from the linked Immich album back to this shared Google Photos album. |
 | `googlePhotos[].upload.storageMode` | string | inherited | Per-album override for `quota` or `unlimited`. |
@@ -229,9 +230,13 @@ Changing the default import account restarts the app because the connection key 
 
 A pasted `oauth_token` is stored by `gotohp-cli` in `googleUpload.gotohpConfig`, and a pasted `cookies.txt` is stored with mode 0600. The Web UI never shows those values again. Account Immich API keys live in `config.json`, so keep that file private.
 
+For a different Immich server origin, reset accounts and set up the server with a new API key. Existing keys are scoped to their configured server.
+
+Public Google Photos media downloads default to 128 MiB per response, including motion sidecars. Set `GOOGLE_MEDIA_MAX_MIB` to a positive number of MiB to adjust this limit. Oversized media is reported as an item failure. The importer limits concurrent media work across albums using the per-response limit and room for both parts of a motion photo. A custom limit larger than the default can require more memory for a single item.
+
 ### Reset accounts
 
-**Reset accounts** clears every account, Immich API key, Google credential, cookie file, notification target, ntfy token, and Immich album ID. Album URLs, names, and sync intervals stay. The app returns to the first-run setup. Photos already imported into Immich are not deleted.
+**Reset accounts** clears every account, Immich API key, Google credential, cookie file, notification target, ntfy token, and Immich album ID. Album URLs, names, and sync intervals stay. Reset removes the default and generated credential files. Custom credential paths are disconnected and their files stay on disk. The app returns to the first-run setup. Photos already imported into Immich are not deleted.
 
 Use it when you want a clean configuration without deleting your album links one by one. The reset also turns off Google upload for every album, because no Google account remains.
 
@@ -266,8 +271,8 @@ When the Web UI is enabled, the embedded server provides the following endpoints
 
 | Endpoint | Method | Description |
 | --- | --- | --- |
-| `/api/sync` | `POST` / `GET` | Trigger an immediate sync run of all configured albums outside their normal sync interval. Returns `{"status":"ok","message":"Sync triggered"}`. |
-| `/sync_now` | `POST` / `GET` | Alias for `/api/sync`, convenient for Home Assistant buttons or curl commands. |
+| `/api/sync` | `POST` | Trigger an immediate sync run of all configured albums outside their normal sync interval. Returns `{"status":"ok","message":"Sync triggered"}`. |
+| `/sync_now` | `POST` | Alias for `/api/sync`, convenient for Home Assistant buttons or curl commands. |
 | `/api/status` | `GET` | Return current album synchronization progress, Immich connection status, and `lastRun`/`nextRun` timestamps. |
 | `/sync/status` | `GET` | Alias for `/api/status`. |
 | `/api/logs` | `GET` | Return the latest raw application logs. |

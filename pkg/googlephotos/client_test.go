@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -30,7 +31,7 @@ func TestNewClientHasNoOverallTimeout(t *testing.T) {
 // A body that trickles in over several reads must still be downloaded in full.
 func TestDownloadMediaSlowBody(t *testing.T) {
 	jpg := fakeJPEG()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/item=d":
 			w.Header().Set("Content-Type", "image/jpeg")
@@ -49,10 +50,15 @@ func TestDownloadMediaSlowBody(t *testing.T) {
 	defer server.Close()
 
 	client := NewClient(slog.New(slog.NewTextHandler(io.Discard, nil)), 10)
+	client.client.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+	}
+	client.client.Transport.(*http.Transport).TLSClientConfig = server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	client.client.Transport.(*http.Transport).TLSClientConfig.ServerName = "example.com"
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	data, _, isVideo, isLive, err := DownloadMedia(ctx, client, server.URL+"/item")
+	data, _, isVideo, isLive, err := DownloadMedia(ctx, client, "https://lh3.googleusercontent.com/item")
 	if err != nil {
 		t.Fatalf("slow download failed: %v", err)
 	}
@@ -61,5 +67,17 @@ func TestDownloadMediaSlowBody(t *testing.T) {
 	}
 	if string(data) != string(jpg) {
 		t.Fatalf("expected full image body, got %d bytes", len(data))
+	}
+}
+
+func TestMediaWorkerLimitReservesRoomForMotionPhotos(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	t.Setenv("GOOGLE_MEDIA_MAX_MIB", "128")
+	if got := NewClient(logger, 20).MediaWorkerLimit(); got != 1 {
+		t.Fatalf("default media worker limit = %d, want 1", got)
+	}
+	t.Setenv("GOOGLE_MEDIA_MAX_MIB", "32")
+	if got := NewClient(logger, 20).MediaWorkerLimit(); got != 4 {
+		t.Fatalf("media worker limit for a 32 MiB cap = %d, want 4", got)
 	}
 }

@@ -65,7 +65,7 @@ func TestDownloadMediaVideoFromPosterFrame(t *testing.T) {
 				w.Header().Set("Content-Type", "video/mp4")
 				w.Write(videoPayload("isom"))
 			}
-		})), "http://test/item")
+		})), "https://lh3.googleusercontent.com/item")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -97,7 +97,7 @@ func TestDownloadMediaLivePhotoSidecar(t *testing.T) {
 				w.Write(videoPayload("qt  "))
 				w.Write([]byte("com.apple.quicktime.content.identifier"))
 			}
-		})), "http://test/item")
+		})), "https://lh3.googleusercontent.com/item")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -130,7 +130,7 @@ func TestDownloadMediaHeicLivePhoto(t *testing.T) {
 				w.Write(videoPayload("qt  "))
 				w.Write([]byte("com.apple.quicktime.content.identifier"))
 			}
-		})), "http://test/item")
+		})), "https://lh3.googleusercontent.com/item")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestDownloadMediaPlainHeic(t *testing.T) {
 			case "/item=dv":
 				http.Error(w, "not found", http.StatusNotFound)
 			}
-		})), "http://test/item")
+		})), "https://lh3.googleusercontent.com/item")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -187,7 +187,7 @@ func TestDownloadMediaPlainAVIF(t *testing.T) {
 			case "/item=dv":
 				http.Error(w, "not found", http.StatusNotFound)
 			}
-		})), "http://test/item")
+		})), "https://lh3.googleusercontent.com/item")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -213,7 +213,7 @@ func TestDownloadMediaPlainImage(t *testing.T) {
 			case "/item=dv":
 				http.Error(w, "not found", http.StatusNotFound)
 			}
-		})), "http://test/item")
+		})), "https://lh3.googleusercontent.com/item")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -241,7 +241,7 @@ func TestDownloadMediaDirectVideo(t *testing.T) {
 				w.Header().Set("Content-Type", "video/mp4")
 				w.Write(videoPayload("mp42"))
 			}
-		})), "http://test/item")
+		})), "https://lh3.googleusercontent.com/item")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -274,7 +274,7 @@ func TestDownloadMediaRejectsFakeSidecar(t *testing.T) {
 					w.Header().Set("Content-Type", "video/mp4")
 					w.Write([]byte("<html>error page</html>"))
 				}
-			})), "http://test/item")
+			})), "https://lh3.googleusercontent.com/item")
 		return d, v, l, e
 	}()
 	if err != nil {
@@ -294,7 +294,7 @@ func TestDownloadMediaDownloadError(t *testing.T) {
 	_, _, _, _, err := DownloadMedia(context.Background(),
 		newTestClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "not found", http.StatusNotFound)
-		})), "http://test/item")
+		})), "https://lh3.googleusercontent.com/item")
 	if err == nil {
 		t.Fatal("expected error from failed download")
 	}

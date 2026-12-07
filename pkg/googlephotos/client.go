@@ -2,11 +2,15 @@ package googlephotos
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -20,9 +24,27 @@ const (
 	jitterRange = 250
 )
 
+var errGoogleDestination = errors.New("expected an HTTPS Google Photos or media URL")
+
+func validateGoogleURL(u *url.URL) error {
+	if u.Scheme != "https" || u.User != nil || (u.Port() != "" && u.Port() != "443") {
+		return errGoogleDestination
+	}
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "photos.google.com", "photos.app.goo.gl":
+		return nil
+	}
+	if strings.HasSuffix(host, ".googleusercontent.com") {
+		return nil
+	}
+	return errGoogleDestination
+}
+
 type Client struct {
-	client *http.Client
-	logger *slog.Logger
+	client        *http.Client
+	logger        *slog.Logger
+	maxMediaBytes int64
 }
 
 // NewClient creates a Google Photos HTTP client with connection pooling tuned to the given concurrency level
@@ -34,11 +56,23 @@ func NewClient(logger *slog.Logger, maxConnsPerHost int) *Client {
 	if err != nil {
 		logger.Warn("Failed to create cookie jar, continuing without cookies", "error", err)
 	}
+	limit := int64(defaultMaxMediaBytes)
+	if raw := strings.TrimSpace(os.Getenv("GOOGLE_MEDIA_MAX_MIB")); raw != "" {
+		if mib, err := strconv.ParseInt(raw, 10, 32); err == nil && mib > 0 {
+			limit = mib << 20
+		} else {
+			logger.Warn("Ignoring invalid GOOGLE_MEDIA_MAX_MIB")
+		}
+	}
 	return &Client{
+		maxMediaBytes: limit,
 		client: &http.Client{
 			Jar: jar,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				return nil
+				if len(via) >= 10 {
+					return fmt.Errorf("%w: too many redirects", errGoogleDestination)
+				}
+				return validateGoogleURL(req.URL)
 			},
 			Transport: &http.Transport{
 				MaxIdleConns:          100,
@@ -49,14 +83,20 @@ func NewClient(logger *slog.Logger, maxConnsPerHost int) *Client {
 				ExpectContinueTimeout: time.Second,
 				ForceAttemptHTTP2:     true,
 			},
-			// No overall client timeout: shared-album videos can be several
-			// gigabytes and legitimately take longer than the old 120s limit.
+			// Slow media transfers can legitimately take longer than 120s.
 			// Header/TLS timeouts above still bound connection setup, and the
 			// sync context cancels downloads on shutdown.
 			Timeout: 0,
 		},
 		logger: logger,
 	}
+}
+
+// MediaWorkerLimit caps simultaneous download-through-upload operations across
+// albums. Reserve room for the original, a sidecar, and a read buffer.
+func (c *Client) MediaWorkerLimit() int {
+	const mediaBudgetBytes = 384 << 20
+	return max(1, int(mediaBudgetBytes/(3*c.maxMediaBytes)))
 }
 
 // Get performs a GET request with retry logic
@@ -110,8 +150,14 @@ func (c *Client) doWithRetry(ctx context.Context, makeReq func(context.Context) 
 			return nil, err
 		}
 
+		if err := validateGoogleURL(req.URL); err != nil {
+			return nil, err
+		}
 		resp, err := c.client.Do(req)
 		if err != nil {
+			if errors.Is(err, errGoogleDestination) {
+				return nil, err
+			}
 			lastErr = err
 			sleepTime := baseBackoff * time.Duration(i+1)
 			c.logger.Warn("Network error, retrying", "error", err, "sleep", sleepTime, "attempt", i+1)

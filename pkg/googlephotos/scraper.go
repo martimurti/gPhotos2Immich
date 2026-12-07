@@ -4,16 +4,48 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 )
+
+const (
+	maxPageBytes         = 32 << 20
+	defaultMaxMediaBytes = 128 << 20
+)
+
+// ErrMediaTooLarge reports a media response over the configured in-memory limit.
+var ErrMediaTooLarge = errors.New("Google media exceeds the download limit")
+
+func readBounded(body io.Reader, limit int64, sizeError error) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, sizeError
+	}
+	return data, nil
+}
+
+func (c *Client) readMedia(resp *http.Response) ([]byte, error) {
+	if resp.ContentLength > c.maxMediaBytes {
+		return nil, c.mediaSizeError()
+	}
+	return readBounded(resp.Body, c.maxMediaBytes, c.mediaSizeError())
+}
+
+func (c *Client) mediaSizeError() error {
+	return fmt.Errorf("%w (%d MiB)", ErrMediaTooLarge, c.maxMediaBytes>>20)
+}
 
 // Pre-compiled regexps for scraping performance
 var (
@@ -65,7 +97,7 @@ func ScrapeAlbum(ctx context.Context, client *Client, albumURL string) (*Album, 
 		finalURL = resp.Request.URL.String()
 	}
 
-	bodyBytes, err := io.ReadAll(resp.Body)
+	bodyBytes, err := readBounded(resp.Body, maxPageBytes, errors.New("Google album page exceeds the download limit"))
 	if err != nil {
 		return nil, err
 	}
@@ -156,24 +188,25 @@ func ScrapeAlbum(ctx context.Context, client *Client, albumURL string) (*Album, 
 			}
 		}
 
-		if mediaKey != "" {
-			client.logger.Info("Album has continuation token, fetching remaining items", "count", len(photos))
-			const maxPages = 500
-			for page := 0; page < maxPages && continueToken != ""; page++ {
-				client.logger.Debug("Fetching album page", "page", page+2, "total_items", len(photos))
-				nextPhotos, nextToken, fetchErr := fetchNextPage(ctx, client, mediaKey, authKey, continueToken, sourcePath, wiz, contributors)
-				if fetchErr != nil {
-					client.logger.Warn("Pagination stopped", "page", page+2, "error", fetchErr)
-					break
-				}
-				if len(nextPhotos) == 0 {
-					break
-				}
-				photos = append(photos, nextPhotos...)
-				continueToken = nextToken
+		if mediaKey == "" {
+			return nil, fmt.Errorf("incomplete Google album: pagination has no album media key")
+		}
+		client.logger.Info("Album has continuation token, fetching remaining items", "count", len(photos))
+		const maxPages = 500
+		for page := 0; page < maxPages && continueToken != ""; page++ {
+			client.logger.Debug("Fetching album page", "page", page+2, "total_items", len(photos))
+			nextPhotos, nextToken, err := fetchNextPage(ctx, client, mediaKey, authKey, continueToken, sourcePath, wiz, contributors)
+			if err != nil {
+				return nil, fmt.Errorf("incomplete Google album: page %d: %w", page+2, err)
 			}
-		} else {
-			client.logger.Warn("Could not determine album mediaKey, pagination skipped")
+			if nextToken == continueToken {
+				return nil, fmt.Errorf("incomplete Google album: repeated continuation token on page %d", page+2)
+			}
+			photos = append(photos, nextPhotos...)
+			continueToken = nextToken
+		}
+		if continueToken != "" {
+			return nil, fmt.Errorf("incomplete Google album: pagination limit reached")
 		}
 	}
 
@@ -574,15 +607,12 @@ func fetchNextPage(ctx context.Context, client *Client, mediaKey, authKey, pageT
 		formBody.Set("at", wiz.AT)
 	}
 
-	batchURL := fmt.Sprintf(
-		"https://photos.google.com%sdata/batchexecute?rpcids=snAcKc&source-path=%s&f.sid=%s&bl=%s&pageId=none&rt=c",
-		wiz.Path,
-		url.QueryEscape(sourcePath),
-		url.QueryEscape(wiz.SID),
-		url.QueryEscape(wiz.BL),
-	)
-
-	resp, err := client.Post(ctx, batchURL, "application/x-www-form-urlencoded;charset=UTF-8", formBody.Encode())
+	batchURL := url.URL{Scheme: "https", Host: "photos.google.com", Path: wiz.Path + "data/batchexecute"}
+	batchURL.RawQuery = url.Values{
+		"rpcids": {"snAcKc"}, "source-path": {sourcePath}, "f.sid": {wiz.SID},
+		"bl": {wiz.BL}, "pageId": {"none"}, "rt": {"c"},
+	}.Encode()
+	resp, err := client.Post(ctx, batchURL.String(), "application/x-www-form-urlencoded;charset=UTF-8", formBody.Encode())
 	if err != nil {
 		return nil, "", fmt.Errorf("batchexecute request failed: %w", err)
 	}
@@ -592,7 +622,7 @@ func fetchNextPage(ctx context.Context, client *Client, mediaKey, authKey, pageT
 		return nil, "", fmt.Errorf("batchexecute returned status %d", resp.StatusCode)
 	}
 
-	respBody, err := io.ReadAll(resp.Body)
+	respBody, err := readBounded(resp.Body, maxPageBytes, errors.New("Google album page exceeds the download limit"))
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to read batchexecute response: %w", err)
 	}
@@ -642,11 +672,18 @@ func parseBatchResponse(body string, contributors map[string]string) ([]Photo, s
 			continue
 		}
 
-		// Extract items from payload[1]
+		if len(payload) < 2 {
+			continue
+		}
 		var photos []Photo
-		if len(payload) > 1 {
-			if items, ok := payload[1].([]interface{}); ok {
-				photos = parsePhotoItems(items, contributors)
+		if payload[1] != nil {
+			items, ok := payload[1].([]interface{})
+			if !ok {
+				continue
+			}
+			photos = parsePhotoItems(items, contributors)
+			if len(items) != 0 && len(photos) == 0 {
+				continue
 			}
 		}
 
@@ -956,6 +993,9 @@ func downloadImageItem(ctx context.Context, client *Client, p Photo) (ItemMedia,
 	// are available for the live-photo upload pair.
 	sidecarData, sidecarExt, err := DownloadMotionVideoSidecar(ctx, client, p.URL)
 	if err != nil {
+		if errors.Is(err, ErrMediaTooLarge) {
+			return ItemMedia{}, err
+		}
 		// Keep the image as a plain photo when the sidecar is unavailable.
 		return ItemMedia{Kind: "image", Data: data, Ext: ext}, nil
 	}
@@ -988,7 +1028,7 @@ func DownloadMedia(ctx context.Context, client *Client, baseUrl string) ([]byte,
 		defer resp2.Body.Close()
 		if resp2.StatusCode == 200 {
 			videoCt := resp2.Header.Get("Content-Type")
-			videoData, err := io.ReadAll(resp2.Body)
+			videoData, err := client.readMedia(resp2)
 			if err != nil {
 				return nil, "", false, false, fmt.Errorf("failed to read video response body: %w", err)
 			}
@@ -997,7 +1037,7 @@ func DownloadMedia(ctx context.Context, client *Client, baseUrl string) ([]byte,
 		}
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := client.readMedia(resp)
 	if err != nil {
 		return nil, "", false, false, fmt.Errorf("failed to read response body: %w", err)
 	}
@@ -1012,7 +1052,7 @@ func DownloadMedia(ctx context.Context, client *Client, baseUrl string) ([]byte,
 		defer resp2.Body.Close()
 		if resp2.StatusCode == 200 {
 			videoCt := resp2.Header.Get("Content-Type")
-			videoData, err := io.ReadAll(resp2.Body)
+			videoData, err := client.readMedia(resp2)
 			if err != nil {
 				return nil, "", false, false, fmt.Errorf("failed to read video response body: %w", err)
 			}
@@ -1030,6 +1070,8 @@ func DownloadMedia(ctx context.Context, client *Client, baseUrl string) ([]byte,
 				return data, extensionFromContentType(ct), false, true, nil
 			}
 			return sidecarData, sidecarExt, true, false, nil
+		} else if errors.Is(sidecarErr, ErrMediaTooLarge) {
+			return nil, "", false, false, sidecarErr
 		}
 	}
 
@@ -1074,6 +1116,9 @@ func DownloadMotionVideoSidecar(ctx context.Context, client *Client, baseUrl str
 		return nil, "", fmt.Errorf("sidecar download returned status %d", resp.StatusCode)
 	}
 
+	if resp.ContentLength > client.maxMediaBytes {
+		return nil, "", client.mediaSizeError()
+	}
 	ct := resp.Header.Get("Content-Type")
 
 	var data []byte
@@ -1085,14 +1130,14 @@ func DownloadMotionVideoSidecar(ctx context.Context, client *Client, baseUrl str
 			return nil, "", fmt.Errorf("sidecar is not a video payload (type: %s)", ct)
 		}
 
-		rest, err := io.ReadAll(resp.Body)
+		rest, err := readBounded(resp.Body, client.maxMediaBytes-int64(n), client.mediaSizeError())
 		if err != nil {
 			return nil, "", fmt.Errorf("failed to read sidecar body: %w", err)
 		}
 		data = append(buf[:n], rest...)
 	} else {
 		var err error
-		data, err = io.ReadAll(resp.Body)
+		data, err = client.readMedia(resp)
 		if err != nil {
 			return nil, "", fmt.Errorf("failed to read sidecar body: %w", err)
 		}

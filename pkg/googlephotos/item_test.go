@@ -78,7 +78,7 @@ func TestDownloadItemMediaVideoWithAppleLivePhotoTags(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	media, err := DownloadItemMedia(context.Background(), client, Photo{URL: "/item", IsVideo: true})
+	media, err := DownloadItemMedia(context.Background(), client, Photo{URL: "https://lh3.googleusercontent.com/item", IsVideo: true})
 	if err != nil {
 		t.Fatalf("download failed: %v", err)
 	}
@@ -114,7 +114,7 @@ func TestDownloadItemMediaHeicLivePhoto(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	media, err := DownloadItemMedia(context.Background(), client, Photo{URL: "/item"})
+	media, err := DownloadItemMedia(context.Background(), client, Photo{URL: "https://lh3.googleusercontent.com/item"})
 	if err != nil {
 		t.Fatalf("download failed: %v", err)
 	}
@@ -141,7 +141,7 @@ func TestDownloadItemMediaPlainHeic(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	media, err := DownloadItemMedia(context.Background(), client, Photo{URL: "/item"})
+	media, err := DownloadItemMedia(context.Background(), client, Photo{URL: "https://lh3.googleusercontent.com/item"})
 	if err != nil {
 		t.Fatalf("download failed: %v", err)
 	}
@@ -168,7 +168,7 @@ func TestDownloadItemMediaPlainVideo(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	media, err := DownloadItemMedia(context.Background(), client, Photo{URL: "/item", IsVideo: true})
+	media, err := DownloadItemMedia(context.Background(), client, Photo{URL: "https://lh3.googleusercontent.com/item", IsVideo: true})
 	if err != nil {
 		t.Fatalf("download failed: %v", err)
 	}
@@ -195,7 +195,7 @@ func TestDownloadItemMediaLivePhoto(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	media, err := DownloadItemMedia(context.Background(), client, Photo{URL: "/item"})
+	media, err := DownloadItemMedia(context.Background(), client, Photo{URL: "https://lh3.googleusercontent.com/item"})
 	if err != nil {
 		t.Fatalf("download failed: %v", err)
 	}
@@ -221,7 +221,7 @@ func TestDownloadItemMediaPlainImage(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	media, err := DownloadItemMedia(context.Background(), client, Photo{URL: "/item"})
+	media, err := DownloadItemMedia(context.Background(), client, Photo{URL: "https://lh3.googleusercontent.com/item"})
 	if err != nil {
 		t.Fatalf("download failed: %v", err)
 	}
@@ -244,7 +244,7 @@ func TestDownloadItemMediaVideoItemWithoutStream(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	}))
-	_, err := DownloadItemMedia(context.Background(), client, Photo{URL: "/item", IsVideo: true})
+	_, err := DownloadItemMedia(context.Background(), client, Photo{URL: "https://lh3.googleusercontent.com/item", IsVideo: true})
 	if err == nil {
 		t.Fatal("expected an error when a video item has no usable video stream")
 	}

@@ -8,7 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"warreth.dev/gphotos2immich/pkg/config"
 	"warreth.dev/gphotos2immich/pkg/syncback"
@@ -620,7 +623,7 @@ func TestHandleSetupAccount(t *testing.T) {
 			URL: "https://photos.app.goo.gl/x", AlbumName: "Holiday", SyncInterval: "12h",
 		}},
 	})
-	server.OnConfigChange = func() {}
+	server.OnConfigChange = func(*config.Config) bool { return false }
 
 	body := []byte(`{"apiURL":"` + immichServer.URL + `","name":"","immichApiKey":"setup-key"}`)
 	req := httptest.NewRequest(http.MethodPost, "/api/setup/account", bytes.NewReader(body))
@@ -700,7 +703,7 @@ func TestHandleSetupAccountReusesSameUser(t *testing.T) {
 			GoogleEmail: "warre@example.com",
 		}},
 	})
-	server.OnConfigChange = func() {}
+	server.OnConfigChange = func(*config.Config) bool { return false }
 
 	body := []byte(`{"apiURL":"` + immichServer.URL + `","name":"","immichApiKey":"new-key"}`)
 	req := httptest.NewRequest(http.MethodPost, "/api/setup/account", bytes.NewReader(body))
@@ -725,6 +728,7 @@ func TestHandleSetupAccountReusesSameUser(t *testing.T) {
 
 func TestHandleResetAccounts(t *testing.T) {
 	dir := t.TempDir()
+	t.Chdir(dir)
 	configPath := filepath.Join(dir, "config.json")
 	gotohpPath := filepath.Join(dir, "gotohp.config")
 	cookiesPath := filepath.Join(dir, "web-cookies.txt")
@@ -771,7 +775,7 @@ func TestHandleResetAccounts(t *testing.T) {
 	}
 
 	server := NewServer(configPath)
-	server.OnConfigChange = func() {}
+	server.OnConfigChange = func(*config.Config) bool { return false }
 
 	req := httptest.NewRequest(http.MethodPost, "/api/accounts/reset", nil)
 	rec := httptest.NewRecorder()
@@ -785,6 +789,9 @@ func TestHandleResetAccounts(t *testing.T) {
 	}
 
 	reset := readSavedConfig(t, configPath)
+	if reset.AlbumTargetGeneration == "" || reset.AlbumTargetGeneration == cfg.AlbumTargetGeneration {
+		t.Fatal("account reset did not invalidate saved album destinations")
+	}
 	if len(reset.Accounts) != 0 {
 		t.Fatalf("accounts = %#v", reset.Accounts)
 	}
@@ -800,8 +807,8 @@ func TestHandleResetAccounts(t *testing.T) {
 	if reset.GoogleUpload.Enabled {
 		t.Fatal("googleUpload.enabled must be cleared")
 	}
-	if reset.GoogleUpload.GotohpConfig != gotohpPath || reset.GoogleUpload.WebCookiesFile != cookiesPath {
-		t.Fatalf("credential paths were not preserved: %#v", reset.GoogleUpload)
+	if reset.GoogleUpload.GotohpConfig == gotohpPath || reset.GoogleUpload.WebCookiesFile == cookiesPath {
+		t.Fatalf("external credential paths were retained: %#v", reset.GoogleUpload)
 	}
 	if len(reset.GooglePhotos) != 1 {
 		t.Fatalf("albums = %#v", reset.GooglePhotos)
@@ -821,11 +828,212 @@ func TestHandleResetAccounts(t *testing.T) {
 	}
 
 	for _, path := range []string{gotohpPath, cookiesPath, accountCookiesPath} {
-		if _, err := os.Stat(path); !os.IsNotExist(err) {
-			t.Fatalf("credential file %s was not removed: %v", path, err)
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("external file %s was removed: %v", path, err)
 		}
 	}
 	if _, err := os.Stat(statePath); err != nil {
 		t.Fatalf("sync state must be preserved: %v", err)
+	}
+}
+
+func TestRemovingDefaultAccountClearsItsMirroredKey(t *testing.T) {
+	s, _, filename := newAccountsTestServer(t, config.Config{
+		ApiURL:               "https://immich.example.test/api",
+		ApiKey:               "first-key",
+		DefaultImportAccount: "first",
+		Accounts: []config.AccountMapping{
+			{ID: "first", ImmichUserID: "first", ImmichAPIKey: "first-key"},
+			{ID: "second", ImmichUserID: "second", ImmichAPIKey: "second-key"},
+		},
+	})
+	if err := s.persistAccounts([]config.AccountMapping{{ID: "second", ImmichUserID: "second", ImmichAPIKey: "second-key"}}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := readSavedConfig(t, filename)
+	if cfg.ApiKey != "second-key" || cfg.DefaultImportAccount != "second" {
+		t.Fatalf("removed first account still has a mirror or default: %+v", cfg.Accounts)
+	}
+	if err := s.persistAccounts(nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg = readSavedConfig(t, filename)
+	if cfg.ApiKey != "" || cfg.DefaultImportAccount != "" {
+		t.Fatal("removed final account still has a mirror or default")
+	}
+}
+
+func TestEnvironmentKeyCannotFollowAnOriginChange(t *testing.T) {
+	t.Setenv("IMMICH_API_KEY", "synthetic-environment-key")
+	t.Setenv("IMMICH_API_URL", "")
+	server, _, path := newAccountsTestServer(t, config.Config{ApiURL: "https://immich.example.test/api"})
+	callConfig := func(apiURL string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/config", strings.NewReader(`{"apiURL":"`+apiURL+`","googlePhotos":[]}`))
+		res := httptest.NewRecorder()
+		server.handleConfig(res, req)
+		return res
+	}
+	if res := callConfig("https://immich.example.test:443/api"); res.Code != http.StatusOK {
+		t.Fatalf("same origin: %d %s", res.Code, res.Body)
+	}
+	if res := callConfig("https://other.example.test/api"); res.Code != http.StatusBadRequest {
+		t.Fatalf("origin change: %d %s", res.Code, res.Body)
+	}
+	cfg := readSavedConfig(t, path)
+	if cfg.ApiURL != "https://immich.example.test:443/api" {
+		t.Fatalf("origin changed on disk: %s", cfg.ApiURL)
+	}
+}
+
+func TestResetWhileRemoteAccountStatusIsPending(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		name := "account status"
+		if legacy {
+			name = "legacy migration"
+		}
+		t.Run(name, func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			release := make(chan struct{})
+			immich := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-release
+				w.Write([]byte(`{"id":"fixture-owner","name":"Fixture"}`))
+			}))
+			defer immich.Close()
+			defer close(release)
+
+			cfg := config.Config{ApiURL: immich.URL, ApiKey: "fixture-key"}
+			if !legacy {
+				cfg.Accounts = []config.AccountMapping{{ID: "fixture-owner", ImmichUserID: "fixture-owner", ImmichAPIKey: "fixture-key"}}
+			}
+			app, _, path := newAccountsTestServer(t, cfg)
+			statusDone := make(chan struct{})
+			go func() {
+				app.handleAccounts(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/api/accounts", nil))
+				close(statusDone)
+			}()
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				t.Fatal("account request did not reach the mock")
+			}
+
+			resetDone := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				rec := httptest.NewRecorder()
+				app.handleResetAccounts(rec, httptest.NewRequest(http.MethodPost, "/api/accounts/reset", nil))
+				resetDone <- rec
+			}()
+			select {
+			case res := <-resetDone:
+				if res.Code != http.StatusOK {
+					t.Fatalf("reset returned %d %s", res.Code, res.Body)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("reset waited for an unrelated remote account read")
+			}
+			select {
+			case <-statusDone:
+				t.Fatal("remote status did not remain pending during reset")
+			default:
+			}
+
+			// Let the migration finish after the reset, without creating an
+			// account from its obsolete config snapshot.
+			release <- struct{}{}
+			if legacy {
+				select {
+				case <-statusDone:
+				case <-time.After(time.Second):
+					t.Fatal("legacy status did not complete")
+				}
+				saved := readSavedConfig(t, path)
+				if saved.ApiKey != "" || len(saved.Accounts) != 0 {
+					t.Fatal("obsolete migration restored the reset credentials")
+				}
+			}
+		})
+	}
+}
+
+func TestAccountStatusKeepsItsOriginAndMappingsAcrossConfigChange(t *testing.T) {
+	initialRequest := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseRequest := func() { releaseOnce.Do(func() { close(release) }) }
+	var reads, mismatches atomic.Int32
+	oldImmich := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-api-key") != "fixture-original" {
+			mismatches.Add(1)
+			http.Error(w, "incorrect fixture key", http.StatusForbidden)
+			return
+		}
+		if reads.Add(1) == 1 {
+			close(initialRequest)
+			<-release
+		}
+		if r.URL.Path == "/users" {
+			w.Write([]byte(`[]`))
+		} else {
+			w.Write([]byte(`{"id":"owner","name":"Original"}`))
+		}
+	}))
+	defer oldImmich.Close()
+	defer releaseRequest()
+
+	before := config.Config{
+		ApiURL: oldImmich.URL, ApiKey: "fixture-original", DefaultImportAccount: "before",
+		Accounts: []config.AccountMapping{{ID: "before", ImmichUserID: "owner", ImmichAPIKey: "fixture-original"}},
+	}
+	server, service, path := newAccountsTestServer(t, before)
+	readDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		response := httptest.NewRecorder()
+		server.handleAccounts(response, httptest.NewRequest(http.MethodGet, "/api/accounts", nil))
+		readDone <- response
+	}()
+	select {
+	case <-initialRequest:
+	case <-time.After(time.Second):
+		t.Fatal("status request did not reach the original fixture")
+	}
+
+	after := config.Config{
+		ApiURL: "https://new-immich.example.test/api", ApiKey: "fixture-replacement", DefaultImportAccount: "after",
+		Accounts: []config.AccountMapping{{ID: "after", ImmichUserID: "owner", ImmichAPIKey: "fixture-replacement"}},
+	}
+	body, err := json.Marshal(after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := httptest.NewRecorder()
+	server.handleConfig(write, httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(body)))
+	if write.Code != http.StatusOK || readSavedConfig(t, path).ApiURL != after.ApiURL {
+		t.Fatalf("replacement config not saved: %d %s", write.Code, write.Body)
+	}
+	if accounts := service.Accounts(); len(accounts) != 1 || accounts[0].ID != "before" {
+		t.Fatal("new origin's mappings were installed in the old service")
+	}
+	// A later same-origin refresh of the live service is independent of the
+	// earlier status request's captured view.
+	service.SetAccounts([]config.AccountMapping{{ID: "refreshed", ImmichUserID: "owner", ImmichAPIKey: "fixture-original"}}, false)
+	releaseRequest()
+	select {
+	case response := <-readDone:
+		var returned struct {
+			Accounts []struct{ ID string }
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &returned); err != nil ||
+			len(returned.Accounts) != 1 || returned.Accounts[0].ID != "before" {
+			t.Fatalf("account status lost its captured snapshot: %s (%v)", response.Body, err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("original status request did not complete")
+	}
+	if mismatches.Load() != 0 || reads.Load() < 2 {
+		t.Fatalf("original fixture got %d calls with a mismatched key across %d valid reads", mismatches.Load(), reads.Load())
 	}
 }

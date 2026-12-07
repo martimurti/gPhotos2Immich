@@ -92,7 +92,8 @@ var indexHTML []byte
 type Server struct {
 	configPath     string
 	mu             sync.Mutex
-	OnConfigChange func()
+	configRevision uint64
+	OnConfigChange func(*config.Config) bool
 	OnSyncTrigger  func()
 	SyncBack       *syncback.Service
 	PrivateImport  PrivateImportManager
@@ -102,7 +103,7 @@ func NewServer(configPath string) *Server {
 	return &Server{configPath: configPath}
 }
 
-func (s *Server) Start(port int) error {
+func (s *Server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/api/config", s.handleConfig)
@@ -130,14 +131,41 @@ func (s *Server) Start(port int) error {
 	mux.HandleFunc("/api/google/private/cancel", s.handlePrivateCancel)
 	mux.HandleFunc("/api/notifications/test", s.handleNotificationTest)
 
+	protection := http.NewCrossOriginProtection()
+	return protection.Handler(mux)
+}
+
+func (s *Server) Start(port int) error {
 	addr := fmt.Sprintf(":%d", port)
 	srv := &http.Server{
 		Addr:    addr,
-		Handler: mux,
+		Handler: s.handler(),
 	}
 
 	fmt.Printf("Config Web UI running on http://localhost%s\n", addr)
 	return srv.ListenAndServe()
+}
+
+// ReadConfig reads the configuration with its revision under the writer lock.
+func (s *Server) ReadConfig() (*config.Config, uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cfg, err := config.ReadConfig(s.configPath)
+	return cfg, s.configRevision, err
+}
+
+// AttachRuntime publishes services only when their original configuration
+// revision is still current. activate must not call back into the server.
+func (s *Server) AttachRuntime(revision uint64, service *syncback.Service, manager PrivateImportManager, activate func()) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if revision != s.configRevision {
+		return false
+	}
+	s.SyncBack = service
+	s.PrivateImport = manager
+	activate()
+	return true
 }
 
 // SetSyncBack replaces the sync-back service, used after a config reload.
@@ -187,7 +215,8 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost && r.Method != http.MethodGet {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -287,6 +316,7 @@ func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Write(content)
 }
 
@@ -318,11 +348,15 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(existingContent, &existingCfg)
 	}
 
+	if _, ok := raw["apiURL"]; !ok {
+		newCfg.ApiURL = existingCfg.ApiURL
+	}
+
 	// The settings form may omit the API key so a saved page never overwrites
 	// the stored secret with an empty value. The account defaults below can
 	// replace the mirror with the default import account's key.
 	apiKey := strings.TrimSpace(newCfg.ApiKey)
-	if apiKey == "" {
+	if apiKey == "" && immich.SameOrigin(newCfg.ApiURL, existingCfg.ApiURL) {
 		apiKey = existingCfg.ApiKey
 	}
 
@@ -381,7 +415,18 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		mergedCfg.Accounts = normalized
 	}
+	if _, accountsChanged := raw["accounts"]; accountsChanged && apiKey == existingCfg.ApiKey {
+		clearRemovedMirror(&mergedCfg, existingCfg.Accounts)
+	}
 	mergedCfg.ApplyDefaults()
+	if err := validateImmichConnectionChange(&existingCfg, mergedCfg.ApiURL, immichKeys(&mergedCfg)...); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if len(immichKeys(&existingCfg)) != 0 && !immich.SameOrigin(existingCfg.ApiURL, mergedCfg.ApiURL) && mergedCfg.EffectiveApiKey() == "" {
+		http.Error(w, "a new Immich API key is required when changing the server origin", http.StatusBadRequest)
+		return
+	}
 	writeAccountDefaults(existingMap, &mergedCfg)
 
 	// Prettify output
@@ -408,9 +453,10 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Keep the live service in step with the file. The handler already holds
-	// s.mu, so read the field directly instead of calling syncBack().
-	if sb := s.SyncBack; sb != nil {
+	// The attached service has a fixed endpoint. A new origin needs a new
+	// service, so replacement keys are never installed in the old one.
+	sameOrigin := existingCfg.ApiURL == mergedCfg.ApiURL || immich.SameOrigin(existingCfg.ApiURL, mergedCfg.ApiURL)
+	if sb := s.SyncBack; sb != nil && sameOrigin {
 		sb.SetAccounts(mergedCfg.Accounts, mergedCfg.GoogleUpload.StrictAccountMatching)
 	}
 
@@ -423,9 +469,7 @@ func (s *Server) saveConfig(w http.ResponseWriter, r *http.Request) {
 		cachedImmichUserMu.Unlock()
 	}
 
-	if s.OnConfigChange != nil {
-		go s.OnConfigChange()
-	}
+	s.notifyConfigChange()
 
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte(`{"status": "ok"}`))
@@ -565,6 +609,12 @@ func (s *Server) handleTestConnection(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if existing, err := config.ReadConfig(s.configPath); err == nil {
+		if err := validateImmichConnectionChange(existing, req.ApiURL, req.ApiKey); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
 	client := immich.NewClient(req.ApiURL, req.ApiKey, 1)
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
